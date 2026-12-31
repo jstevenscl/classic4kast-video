@@ -235,7 +235,7 @@ async def _refresh_loop(city, state, tz):
 				# same hours=N/slice shape already (see their own
 				# fetch_hourly_forecast signatures).
 				if country == 'CA':
-					hourly = await ec.fetch_hourly_forecast(city['ec_city_id'], city['lat'], city['lon'], hours=12, units=units)
+					hourly = await ec.fetch_hourly_forecast(city['ec_city_id'], city['lat'], city['lon'], hours=12, units=units, tz=tz)
 				elif country == 'INTL':
 					hourly = await open_meteo.fetch_hourly_forecast(city['lat'], city['lon'], hours=12, units=units)
 				else:
@@ -247,7 +247,7 @@ async def _refresh_loop(city, state, tz):
 					named.append(('hourly_forecast_3', hourly_forecast.render(hourly[8:12])))
 			if _screen_enabled(city, 'extended_forecast'):
 				if country == 'CA':
-					extended = await ec.fetch_extended_forecast(city['ec_city_id'], city['lat'], city['lon'], days=6, units=units)
+					extended = await ec.fetch_extended_forecast(city['ec_city_id'], city['lat'], city['lon'], days=6, units=units, tz=tz)
 				elif country == 'INTL':
 					extended = await open_meteo.fetch_extended_forecast(city['lat'], city['lon'], days=6, units=units)
 				else:
@@ -287,7 +287,8 @@ async def _refresh_loop(city, state, tz):
 				named.append(('hourly_graph', hourly_graph.render(graph_points)))
 			if _screen_enabled(city, 'marine_forecast'):
 				marine = await nws.fetch_marine_forecast(city['lat'], city['lon'])
-				named.append(('marine_forecast', marine_forecast.render(marine)))
+				if marine is not None:
+					named.append(('marine_forecast', marine_forecast.render(marine)))
 			if _screen_enabled(city, 'air_quality'):
 				try:
 					aqi = await air_quality.fetch_air_quality(city['lat'], city['lon'])

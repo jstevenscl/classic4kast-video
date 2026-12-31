@@ -155,13 +155,16 @@ def render_markers(img, box, stations, center_lat, center_lon, span_degrees):
 	placed_labels = []
 	for s, x, y, temp_rect in positioned:
 		label_rect = None
-		for dy in _LABEL_OFFSET_STEPS:
-			candidate = {'x': x - _LABEL_W / 2, 'y': y + dy, 'w': _LABEL_W, 'h': _LABEL_H}
+		# Labels stay inside the map box, sideways and vertically.
+		label_x = min(max(x - _LABEL_W / 2, box['x']), box['x'] + box['w'] - _LABEL_W)
+		steps = [dy for dy in _LABEL_OFFSET_STEPS if box['y'] <= y + dy <= box['y'] + box['h'] - _LABEL_H]
+		for dy in steps:
+			candidate = {'x': label_x, 'y': y + dy, 'w': _LABEL_W, 'h': _LABEL_H}
 			if not any(_rects_overlap(candidate, other) for other in (*obstacles, *placed_labels)):
 				label_rect = candidate
 				break
 		if label_rect is None:  # every offset collided -- fall back to the default rather than drop the label
-			label_rect = {'x': x - _LABEL_W / 2, 'y': y + _LABEL_OFFSET_STEPS[0], 'w': _LABEL_W, 'h': _LABEL_H}
+			label_rect = {'x': label_x, 'y': y + (steps or _LABEL_OFFSET_STEPS)[0], 'w': _LABEL_W, 'h': _LABEL_H}
 		placed_labels.append(label_rect)
 
 		label_text = _fit_label(draw, s['name'], f_city, _LABEL_W - 4)

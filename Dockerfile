@@ -27,7 +27,7 @@ FROM python:3.12-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ffmpeg tini tzdata supervisor \
       nodejs npm \
-      chromium fonts-liberation \
+      chromium fonts-liberation fonts-noto-core fonts-noto-cjk \
     && rm -rf /var/lib/apt/lists/*
 
 ENV PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true \

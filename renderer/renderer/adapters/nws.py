@@ -10,6 +10,7 @@ windSpeed is reported in km/h (wmoUnit:km_h-1), not m/s -- using the m/s
 factor inflated wind speed ~3.6x.
 """
 import asyncio
+import math
 import re
 from datetime import datetime, timedelta
 
@@ -33,15 +34,16 @@ _MARINE_ZONES_URL = 'https://api.weather.gov/zones/marine'
 _marine_zones_cache = None
 
 
-def _polygon_centroid(geometry):
-	"""Simple vertex-average centroid (not area-weighted) -- adequate for
-	nearest-zone matching against zones sized like ours (tens of miles), not
-	precise enough for anything requiring a true geometric centroid."""
-	coords = geometry['coordinates']
-	rings = coords[0] if geometry['type'] == 'Polygon' else coords[0][0]
-	xs = [c[0] for c in rings]
-	ys = [c[1] for c in rings]
-	return sum(xs) / len(xs), sum(ys) / len(ys)
+def _polygon_vertices(geometry):
+	"""Every outline point of a zone, so distance is measured to the zone's
+	nearest edge (its coastline side) rather than to a far-offshore middle."""
+	polygons = geometry['coordinates'] if geometry['type'] == 'MultiPolygon' else [geometry['coordinates']]
+	return [(c[0], c[1]) for polygon in polygons for c in polygon[0]]
+
+
+# About 35 miles. -- found live 2026-12-31: with no limit, inland Dallas was
+# shown a bay-waters forecast from the nearest zone, however far away.
+MAX_MARINE_DISTANCE_DEGREES = 0.5
 
 
 _MARINE_ZONE_FETCH_CONCURRENCY = 20
@@ -60,8 +62,7 @@ async def _fetch_zone_centroid(client, sem, zone_id, name):
 			geom = r.json().get('geometry')
 			if not geom:
 				return None
-			clon, clat = _polygon_centroid(geom)
-			return {'id': zone_id, 'name': name, 'lat': clat, 'lon': clon}
+			return {'id': zone_id, 'name': name, 'vertices': _polygon_vertices(geom)}
 		except (httpx.HTTPError, KeyError, IndexError, ZeroDivisionError):
 			return None
 
@@ -87,7 +88,13 @@ async def _nearest_marine_zone(client, lat, lon):
 	zones = await _load_marine_zones(client)
 	if not zones:
 		return None
-	return min(zones, key=lambda z: (z['lat'] - lat) ** 2 + (z['lon'] - lon) ** 2)
+	lon_scale = math.cos(math.radians(lat))
+
+	def distance_sq(zone):
+		return min(((x - lon) * lon_scale) ** 2 + (y - lat) ** 2 for x, y in zone['vertices'])
+
+	zone = min(zones, key=distance_sq)
+	return zone if distance_sq(zone) <= MAX_MARINE_DISTANCE_DEGREES ** 2 else None
 
 
 # Non-greedy body capture runs until the next '.PERIOD...' line or the end
@@ -111,24 +118,32 @@ def _expand_ugc_zones(header_line):
 	parts = parts[:-1]  # drop the trailing DDHHmm expiration code
 	zones, prefix = [], ''
 	for token in parts:
-		if not token.isdigit():
-			prefix = token[:3]
-			zones.append(token)
-		else:
-			zones.append(prefix + token)
+		first, _, last = token.partition('>')  # 'LMZ740>742' is a range
+		if not first.isdigit():
+			prefix, first = first[:3], first[3:]
+		if not first.isdigit() or (last and not last.isdigit()):
+			continue
+		zones.extend(f'{prefix}{n:03d}' for n in range(int(first), int(last or first) + 1))
 	return zones
 
 
+# A UGC header: zone codes then the expiration time, possibly wrapped over
+# several lines.
+_UGC_RE = re.compile(r'^[A-Z]{2}Z\d{3}[->][\d>A-Z\-\n]*?\d{6}-', re.MULTILINE)
+
+
 def _parse_cwf_section(product_text, zone_id):
-	"""CWF bulletins are one text blob covering every zone an office issues
-	for, sections separated by '$$', each starting with a UGC header line
-	naming the zone(s) it applies to. Returns the zone_section_text for the
-	FIRST section whose header references zone_id, or None if not found
-	(e.g. the office's product doesn't cover this particular zone)."""
+	"""CWF/NSH bulletins are one text blob covering every zone an office
+	issues for, sections separated by '$$'. Returns the text following the
+	UGC header of the FIRST section that names zone_id, or None.
+
+	-- found live 2026-12-31: the header is searched for anywhere in the
+	section, because the first zone of a lake (NSH) bulletin follows the
+	bulletin's preamble rather than starting the section."""
 	for section in product_text.split('$$'):
-		first_line = section.strip().split('\n', 1)[0] if section.strip() else ''
-		if zone_id in _expand_ugc_zones(first_line):
-			return section
+		header = _UGC_RE.search(section)
+		if header and zone_id in _expand_ugc_zones(header.group().replace('\n', '')):
+			return section[header.end():]
 	return None
 
 
@@ -136,28 +151,32 @@ async def fetch_marine_forecast(lat, lon):
 	async with httpx.AsyncClient(follow_redirects=True) as client:
 		zone = await _nearest_marine_zone(client, lat, lon)
 		if zone is None:
-			return {'zone_name': '', 'period_name': '', 'text': 'Marine forecast unavailable'}
+			return None  # not a coastal/lakeshore location -- screen is skipped
 
 		zone_resp = await client.get(f'https://api.weather.gov/zones/marine/{zone["id"]}', headers=UA, timeout=10)
 		office = zone_resp.json()['properties']['gridIdentifier']
+		# -- found live 2026-12-31: Great Lakes zones are not in the coastal
+		# waters bulletin (CWF), so lakeshore cities always read 'unavailable'.
+		# Their forecast is the nearshore bulletin (NSH).
+		product = 'NSH' if zone['id'][:2] in ('LC', 'LE', 'LH', 'LM', 'LO', 'LS', 'SL') else 'CWF'
 
 		products_resp = await client.get(
-			f'https://api.weather.gov/products/types/CWF/locations/{office}', headers=UA, timeout=10,
+			f'https://api.weather.gov/products/types/{product}/locations/{office}', headers=UA, timeout=10,
 		)
 		items = products_resp.json().get('@graph', [])
 		if not items:
-			return {'zone_name': zone['name'], 'period_name': '', 'text': 'Marine forecast unavailable'}
+			return None
 
 		product_resp = await client.get(items[0]['@id'], headers=UA, timeout=10)
 		product_text = product_resp.json().get('productText', '')
 
 	section = _parse_cwf_section(product_text, zone['id'])
 	if not section:
-		return {'zone_name': zone['name'], 'period_name': '', 'text': 'Marine forecast unavailable'}
+		return None
 
 	periods = _PERIOD_RE.findall(section)
 	if not periods:
-		return {'zone_name': zone['name'], 'period_name': '', 'text': 'Marine forecast unavailable'}
+		return None
 	name, text = periods[0]
 	return {
 		'zone_name': zone['name'],
@@ -684,6 +703,11 @@ def _project_px(lat, lon, city_lat, city_lon, box_size, span_degrees):
 	return x, y
 
 
+# Room a marker needs around its point: temperature to the left, icon to the
+# right, name above (see regional_map.render_markers).
+_EDGE_X, _EDGE_TOP, _EDGE_BOTTOM = 40, 28, 14
+
+
 def _box_for(lat, lon, city_lat, city_lon, box_size, span_degrees):
 	x, y = _project_px(lat, lon, city_lat, city_lon, box_size, span_degrees)
 	return (x - _MARKER_BOX_W / 2, y - _MARKER_BOX_H / 2, x + _MARKER_BOX_W / 2, y + _MARKER_BOX_H / 2)
@@ -694,7 +718,9 @@ def _boxes_overlap(a, b):
 
 
 def _select_spaced_cities(lat, lon, box_size, span_degrees, seed_boxes=(), countries=None):
-	"""Real WS4KP's own city-selection algorithm (confirmed live against
+	"""Cities too close to an edge to draw in full are skipped.
+
+	Real WS4KP's own city-selection algorithm (confirmed live against
 	netbymatt/ws4kp's regionalforecast.mjs), not a guessed "minimum miles"
 	rule: candidates are walked NEAREST-FIRST and each one's real on-screen
 	pixel bounding box is tested against every already-accepted city's box;
@@ -720,6 +746,11 @@ def _select_spaced_cities(lat, lon, box_size, span_degrees, seed_boxes=(), count
 	accepted = list(seed_boxes)
 	result = []
 	for name, city_lat, city_lon, country in _nearby_major_cities(lat, lon, box_size, span_degrees, countries=countries):
+		# -- found live 2026-12-31: a city near the edge drew its temperature
+		# and name over the title bar or past the bottom of the map.
+		x, y = _project_px(lat, lon, city_lat, city_lon, box_size, span_degrees)
+		if not (_EDGE_X <= x <= box_size[0] - _EDGE_X and _EDGE_TOP <= y <= box_size[1] - _EDGE_BOTTOM):
+			continue
 		box = _box_for(lat, lon, city_lat, city_lon, box_size, span_degrees)
 		if any(_boxes_overlap(box, other) for other in accepted):
 			continue

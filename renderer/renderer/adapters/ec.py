@@ -44,6 +44,23 @@ _CONDITION_ICON = {
 }
 _NIGHT_ICON = {'Sunny': 'Clear', 'Mostly-Clear': 'Mostly-Clear', 'Partly-Cloudy': 'Partly-Cloudy'}
 
+# EC's own icon numbering (weather.gc.ca/weathericons/NN.gif); 30-39 are the
+# night variants, so the code already says day or night for the period it
+# describes. -- found live 2026-12-31: matching text alone drew No-Data for
+# everyday phrasing ('A mix of sun and cloud', 'Chance of flurries'), and
+# judged day/night by the current time even for later periods.
+_CODE_ICON = {
+	0: 'Sunny', 1: 'Sunny', 2: 'Partly-Cloudy', 3: 'Cloudy', 4: 'Cloudy', 5: 'Partly-Cloudy',
+	6: 'Shower', 7: 'Rain-Snow', 8: 'Light-Snow', 9: 'Scattered-Thunderstorms-Day', 10: 'Cloudy',
+	11: 'Rain', 12: 'Shower', 13: 'Rain', 14: 'Freezing-Rain', 15: 'Rain-Snow', 16: 'Light-Snow',
+	17: 'Light-Snow', 18: 'Heavy-Snow', 19: 'Thunderstorm', 23: 'Fog', 24: 'Fog', 25: 'Blowing-Snow',
+	26: 'Light-Snow', 27: 'Sleet', 28: 'Rain',
+	30: 'Clear', 31: 'Mostly-Clear', 32: 'Partly-Cloudy', 33: 'Cloudy', 34: 'Cloudy', 35: 'Partly-Cloudy',
+	36: 'Shower', 37: 'Rain-Snow', 38: 'Light-Snow', 39: 'Scattered-Thunderstorms-Night',
+	40: 'Blowing-Snow', 41: 'Windy', 42: 'Windy', 43: 'Windy', 44: 'Smoke', 45: 'Windy',
+	46: 'Thunderstorm', 47: 'Thunderstorm', 48: 'Windy',
+}
+
 _city_name_cache = None
 
 
@@ -79,6 +96,14 @@ def icon_from_condition(condition_text, lat, lon):
 	if base != 'No-Data' and is_night(lat, lon):
 		return _NIGHT_ICON.get(base, base)
 	return base
+
+
+def _icon(node, condition_text, lat, lon):
+	"""node: EC's {'value': N, ...} icon object; falls back to the condition text."""
+	try:
+		return _CODE_ICON[int(node['value'])]
+	except (KeyError, TypeError, ValueError):
+		return icon_from_condition(condition_text, lat, lon)
 
 
 async def _fetch(city_id):
@@ -117,7 +142,7 @@ async def fetch_current_conditions(city_id, lat, lon, units='imperial'):
 		'location': props['name']['en'][:20],  # matches real WS4KP's 20-char location limit
 		'temp': _fmt_temp(temp_c, units),
 		'condition': condition or 'Unknown',
-		'icon': icon_from_condition(condition, lat, lon),
+		'icon': _icon(cc.get('iconCode'), condition, lat, lon),
 		'humidity': f"{humidity}%" if humidity is not None else '--',
 		'dewpoint': _fmt_temp(dewpoint_c, units),
 		'ceiling': 'Unlimited',  # not present in this endpoint
@@ -128,7 +153,7 @@ async def fetch_current_conditions(city_id, lat, lon, units='imperial'):
 	}
 
 
-async def fetch_hourly_forecast(city_id, lat, lon, hours=5, units='imperial'):
+async def fetch_hourly_forecast(city_id, lat, lon, hours=5, units='imperial', tz=None):
 	props = await _fetch(city_id)
 	entries = props.get('hourlyForecastGroup', {}).get('hourlyForecasts', [])[:hours]
 
@@ -139,60 +164,57 @@ async def fetch_hourly_forecast(city_id, lat, lon, hours=5, units='imperial'):
 		wind_kmh = e.get('wind', {}).get('speed', {}).get('value', {}).get('en')
 		wind_dir = e.get('wind', {}).get('direction', {}).get('value', {}).get('en')
 		ts = e.get('timestamp')
-		hour_label = _format_hour(ts) if ts else '--'
+		hour_label = _format_hour(ts, tz) if ts else '--'
 		temp_str = _fmt_temp(temp_c, units).rstrip('°')
 		out.append({
 			'hour': hour_label,
 			'temp': temp_str,
 			'like': temp_str,
 			'wind': _fmt_wind(wind_dir, wind_kmh, units),
-			'icon': icon_from_condition(condition, lat, lon),
+			'icon': _icon(e.get('iconCode'), condition, lat, lon),
 		})
 	return out
 
 
-def _format_hour(iso_time):
-	dt = datetime.fromisoformat(iso_time.replace('Z', '+00:00'))
+def _format_hour(iso_time, tz=None):
+	# EC timestamps are UTC -- show them in the channel's own zone.
+	dt = datetime.fromisoformat(iso_time.replace('Z', '+00:00')).astimezone(tz or timezone.utc)
 	return dt.strftime('%a %-I %p')
 
 
-async def fetch_extended_forecast(city_id, lat, lon, days=3, units='imperial'):
+async def fetch_extended_forecast(city_id, lat, lon, days=3, units='imperial', tz=None):
 	props = await _fetch(city_id)
 	forecasts = props.get('forecastGroup', {}).get('forecasts', [])
 
+	def temp(period, kind):
+		temps = period.get('temperatures', {}).get('temperature', [])
+		return next((t['value']['en'] for t in temps if t.get('class', {}).get('en') == kind), None)
+
+	def name_of(period):
+		return period.get('period', {}).get('textForecastName', {}).get('en', '')
+
 	out = []
-	for f in forecasts:
+	for i, f in enumerate(forecasts):
 		if len(out) >= days:
 			break
-		name = f.get('period', {}).get('textForecastName', {}).get('en', '')
+		name = name_of(f)
 		if 'night' in name.lower():
 			continue  # daily columns only need the daytime entries; night low is folded in below
-		temps = f.get('temperatures', {}).get('temperature', [])
-		hi = next((t['value']['en'] for t in temps if t.get('class', {}).get('en') == 'high'), None)
-		condition = f.get('abbreviatedForecast', {}).get('textSummary', {}).get('en') \
-			or f.get('textSummary', '') or ''
-		icon_val = f.get('abbreviatedForecast', {}).get('iconCode', {}).get('value')
+		summary = f.get('abbreviatedForecast', {})
+		condition = summary.get('textSummary', {}).get('en') or ''
+		if name.lower() == 'today':
+			name = datetime.now(tz or timezone.utc).strftime('%a')
+		# The low is the night that follows THIS day. Late in the day EC's list
+		# starts at 'Tonight', so pairing by position would be off by one.
+		night = forecasts[i + 1] if i + 1 < len(forecasts) and 'night' in name_of(forecasts[i + 1]).lower() else {}
+		lo = temp(night, 'low')
 		out.append({
 			'date': name[:3] if name else '--',
-			'icon': icon_from_condition(condition or 'partly cloudy', lat, lon) if condition else 'No-Data',
-			'condition': condition or '',  # screens/extended_forecast.py wraps this now, no need to truncate
-			'lo': '--',  # filled from the paired night entry below
-			'hi': _fmt_temp(hi, units).rstrip('°'),
-			'_icon_code': icon_val,
+			'icon': _icon(summary.get('icon'), condition, lat, lon),
+			'condition': condition,  # screens/extended_forecast.py wraps this
+			'lo': _fmt_temp(lo, units).rstrip('°') if lo is not None else '--',
+			'hi': _fmt_temp(temp(f, 'high'), units).rstrip('°'),
 		})
-
-	# Second pass: pull the "low" temperature from each period's own night
-	# pairing where present (EC lists night periods separately with class "low")
-	night_lows = [
-		next((t['value']['en'] for t in f.get('temperatures', {}).get('temperature', []) if t.get('class', {}).get('en') == 'low'), None)
-		for f in forecasts if 'night' in f.get('period', {}).get('textForecastName', {}).get('en', '').lower()
-	]
-	for i, lo in enumerate(night_lows[:len(out)]):
-		if lo is not None:
-			out[i]['lo'] = _fmt_temp(lo, units).rstrip('°')
-
-	for d in out:
-		d.pop('_icon_code', None)
 	return out
 
 
