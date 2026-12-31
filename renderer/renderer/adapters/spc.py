@@ -22,7 +22,7 @@ URL = 'https://www.spc.noaa.gov/products/outlook/day1otlk.png'
 
 
 async def fetch_outlook(box_size):
-	async with httpx.AsyncClient(headers=UA) as client:
+	async with httpx.AsyncClient(headers=UA, follow_redirects=True) as client:
 		r = await client.get(URL, timeout=15)
 		r.raise_for_status()
 	img = Image.open(BytesIO(r.content)).convert('RGB')

@@ -70,7 +70,7 @@ def _hpa_to_inhg(hpa):
 
 
 async def _fetch(lat, lon, units='imperial', **params):
-	async with httpx.AsyncClient() as client:
+	async with httpx.AsyncClient(follow_redirects=True) as client:
 		r = await client.get(FORECAST_URL, params={
 			'latitude': lat, 'longitude': lon,
 			'temperature_unit': 'fahrenheit' if units == 'imperial' else 'celsius',

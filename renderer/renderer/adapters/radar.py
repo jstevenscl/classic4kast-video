@@ -15,6 +15,7 @@ https://mesonet.agron.iastate.edu/data/gis/images/4326/USCOMP/n0r_0.wld
 """
 import csv
 import json
+import logging
 import os
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
@@ -25,6 +26,8 @@ from PIL import Image, ImageChops, ImageDraw
 
 from renderer import assets
 
+log = logging.getLogger(__name__)
+
 UA = {'User-Agent': 'classic4kast (self-hosted weather renderer, personal use)'}
 
 # Real, public-domain US state boundary polygons (lon/lat coordinates) --
@@ -33,6 +36,11 @@ UA = {'User-Agent': 'classic4kast (self-hosted weather renderer, personal use)'}
 # boundaries ourselves from vector data instead of faking a background.
 STATES_GEOJSON_URL = 'https://raw.githubusercontent.com/PublicaMundi/MappingAPI/master/data/geojson/us-states.json'
 _states_cache = None
+
+# url -> PNG bytes. A composite never changes once published, so each one only
+# needs downloading once, however many channels/refresh cycles use it.
+_composite_cache = {}
+_COMPOSITE_CACHE_SIZE = 16
 
 # From the real n0r_0.wld world file (see module docstring).
 ORIGIN_LON, ORIGIN_LAT = -126.0, 50.0
@@ -147,9 +155,15 @@ async def _fetch_composite_at(client, dt):
 	rounded = dt - timedelta(minutes=dt.minute % 5, seconds=dt.second, microseconds=dt.microsecond)
 	for _ in range(4):
 		url = rounded.strftime('https://mesonet.agron.iastate.edu/archive/data/%Y/%m/%d/GIS/uscomp/n0r_%Y%m%d%H%M.png')
-		r = await client.get(url, timeout=15)
-		if r.status_code == 200 and len(r.content) > 10_000:
-			return Image.open(BytesIO(r.content)).convert('RGB'), rounded
+		png = _composite_cache.get(url)
+		if png is None:
+			r = await client.get(url, timeout=15)
+			if r.status_code == 200 and len(r.content) > 10_000:
+				png = _composite_cache[url] = r.content
+				while len(_composite_cache) > _COMPOSITE_CACHE_SIZE:
+					del _composite_cache[next(iter(_composite_cache))]
+		if png is not None:
+			return Image.open(BytesIO(png)).convert('RGB'), rounded
 		rounded -= timedelta(minutes=5)
 	return None, None
 
@@ -283,11 +297,26 @@ async def fetch_radar_frames(lat, lon, box_size, count=8, interval_minutes=5, sp
 	real animated loop (see live_stream.py), not a single static image."""
 	now = datetime.now(timezone.utc)
 	frames = []
-	async with httpx.AsyncClient(headers=UA) as client:
+	# follow_redirects -- found 2026-12-31 (reported from another project on
+	# this same code): IEM can 301 the archive host to iem.weather.im, which
+	# httpx does not follow by default, so every frame was skipped silently.
+	async with httpx.AsyncClient(headers=UA, follow_redirects=True) as client:
 		states = await _get_states_geojson(client)
 		states_json_str = json.dumps(states)
+		failures = 0
 		for i in range(count - 1, -1, -1):
-			national, actual_time = await _fetch_composite_at(client, now - timedelta(minutes=i * interval_minutes))
+			# -- found live 2026-12-31: an intermittent ConnectTimeout from IEM
+			# raised out of here and aborted the channel's ENTIRE data refresh.
+			# Skip the frame; give up after 2 so a dead host can't stall the
+			# refresh for every frame's timeout in turn.
+			try:
+				national, actual_time = await _fetch_composite_at(client, now - timedelta(minutes=i * interval_minutes))
+			except httpx.HTTPError as exc:
+				log.warning(f'radar composite fetch failed: {type(exc).__name__}: {exc}')
+				failures += 1
+				if failures >= 2:
+					break
+				continue
 			if national is None:
 				continue
 			# Deliberately inline/synchronous, not asyncio.to_thread --
@@ -299,4 +328,6 @@ async def fetch_radar_frames(lat, lon, box_size, count=8, interval_minutes=5, sp
 			# off the event loop, and that real CPU-core contention showed
 			# up as more frequent stutter during each refresh burst.
 			frames.append(_crop_and_composite(national, lat, lon, box_size, states_json_str, span_degrees))
+	if not frames:
+		log.warning('no radar composite could be fetched -- radar screen will be off')
 	return frames

@@ -33,7 +33,7 @@ async def fetch_map(lat, lon, box_size, span_degrees=5.0, count=8, target_name=N
 	if given, always includes the channel's own city on the map (real
 	curated city databases -- ours AND real WS4KP's own -- don't guarantee
 	a given target city is in them; see nws._fetch_target_marker)."""
-	async with httpx.AsyncClient(headers=UA) as client:
+	async with httpx.AsyncClient(headers=UA, follow_redirects=True) as client:
 		states = await radar._get_states_geojson(client)
 	states_json_str = json.dumps(states)
 	basemap = radar._build_basemap_layer(states_json_str, box_size, lat, lon, span_degrees)
@@ -46,7 +46,7 @@ async def fetch_map(lat, lon, box_size, span_degrees=5.0, count=8, target_name=N
 async def fetch_map_forecast(lat, lon, box_size, span_degrees=5.0, count=8, target_name=None):
 	"""Same as fetch_map but with tomorrow's forecast data instead of
 	current observations -- see nws.fetch_regional_map_forecast."""
-	async with httpx.AsyncClient(headers=UA) as client:
+	async with httpx.AsyncClient(headers=UA, follow_redirects=True) as client:
 		states = await radar._get_states_geojson(client)
 	states_json_str = json.dumps(states)
 	basemap = radar._build_basemap_layer(states_json_str, box_size, lat, lon, span_degrees)
@@ -60,7 +60,7 @@ async def fetch_map_forecast_night(lat, lon, box_size, span_degrees=5.0, count=8
 	"""Same as fetch_map_forecast but tomorrow NIGHT's low temp/icon --
 	the real WS4KP+ 'Forecast for <Day> Night' sub-page (see
 	nws.fetch_regional_map_forecast_night)."""
-	async with httpx.AsyncClient(headers=UA) as client:
+	async with httpx.AsyncClient(headers=UA, follow_redirects=True) as client:
 		states = await radar._get_states_geojson(client)
 	states_json_str = json.dumps(states)
 	basemap = radar._build_basemap_layer(states_json_str, box_size, lat, lon, span_degrees)
