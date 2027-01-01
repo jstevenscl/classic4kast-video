@@ -16,7 +16,7 @@ APP_PORT    = int(os.environ.get("APP_PORT", "8283"))
 # Single source of truth for the semantic version -- see VOD & DVR Manager's
 # config.py for why (main.py's FastAPI(version=...) and any /version/ route
 # both import this instead of repeating the literal).
-APP_VERSION = "0.1.1"
+APP_VERSION = "0.1.2"
 
 # Persisted log file for main.py's rotating file handler.
 LOG_DIR          = DATA_DIR / "logs"
