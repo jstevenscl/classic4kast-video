@@ -22,7 +22,10 @@ RUN npm ci
 COPY web/frontend/ ./
 RUN npm run build
 
-FROM python:3.12-slim
+# Pinned to trixie (ffmpeg 7.1): ffmpeg 9.x rejects -thread_queue_size on an
+# input, which is how live_stream.py passes it for background music. Move that
+# flag before moving this pin.
+FROM python:3.12-slim-trixie
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ffmpeg tini tzdata supervisor \

@@ -383,9 +383,20 @@ async def _refresh_loop(city, state, tz):
 				city['screens'].get(RADAR_CONFIG_KEY, False) if city.get('screens') is not None else True
 			)
 			if radar_enabled:
-				raw_frames = await radar.fetch_radar_frames(city['lat'], city['lon'], RADAR_BOX, count=8)
+				# -- found live 2026-12-31 (EDM): run()'s cold-start gate waits for
+				# radar_frames to stop being None, so a first fetch that came back
+				# empty or raised left the channel on the loading screen for as long
+				# as the radar host stayed unhelpful. Radar is optional; an empty
+				# list means "no radar slot" until a later fetch succeeds.
+				try:
+					raw_frames = await radar.fetch_radar_frames(city['lat'], city['lon'], RADAR_BOX, count=8)
+				except Exception as exc:  # noqa: BLE001
+					log.error(f"{city['slug']}: radar fetch failed: {type(exc).__name__}: {exc}")
+					raw_frames = []
 				if raw_frames:
 					state.radar_frames = [radar_screen.render(f, city.get('name')) for f in raw_frames]
+				elif state.radar_frames is None:
+					state.radar_frames = []
 			else:
 				state.radar_frames = []  # explicitly disabled -- frame loop treats an empty (non-None) list as "no radar slot"
 			state.alert = alert

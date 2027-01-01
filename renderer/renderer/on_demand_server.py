@@ -213,9 +213,11 @@ async def _prewarm():
 							state.force_render_seen = True
 							if state.task is not None and not state.task.done():
 								log.info(f"{city['slug']}: force-render requested -- restarting live render")
-								state.task.cancel()
+								# Clear the reference first, same reason as in _reaper().
+								task, state.task = state.task, None
+								task.cancel()
 								try:
-									await state.task
+									await task
 								except BaseException:  # noqa: BLE001 -- cancellation itself, or any error mid-teardown; either way we're about to start fresh
 									pass
 								state.last_access = time.time()
@@ -397,23 +399,26 @@ async def _reaper():
 					continue  # never idle-stop -- this channel's whole point is zero cold-start delay
 				if now - state.last_access > idle_timeout:
 					log.info(f'{slug}: idle for {int(now - state.last_access)}s (limit {idle_timeout}s), stopping')
-					task = state.task
-					task.cancel()
-					# Must wait for the real ffmpeg's own cancellation
-					# cleanup (live_stream.run's finally block) to actually
-					# finish before starting a new writer against the same
-					# HLS path -- cancel() only schedules the CancelledError,
-					# it doesn't block until torn down. Skipping this wait
-					# risked two ffmpeg processes writing stream.m3u8
-					# concurrently for the few seconds cleanup can take.
-					try:
-						await task
-					except asyncio.CancelledError:
-						pass
-					state.task = None
-					if mode == 'fire_on_start':
-						continue  # true zero CPU at rest -- do NOT re-arm the loading loop
-					_ensure_loading(slug, city, state)
+					# -- found live 2026-12-31 (EDM): this teardown ran without
+					# state.lock, so a request arriving mid-cancel saw a task that
+					# was not done() yet, treated it as running, and hung. The lock
+					# alone is not enough: _get_or_start's fast path never takes it,
+					# so state.task must be cleared BEFORE the await.
+					async with state.lock:
+						# Re-check: things may have changed while waiting for the lock.
+						if state.task is None or state.task.done() or time.time() - state.last_access <= idle_timeout:
+							continue
+						task, state.task = state.task, None
+						task.cancel()
+						# Wait for live_stream.run's ffmpeg cleanup before anything
+						# else writes to the same HLS path -- cancel() only
+						# schedules the CancelledError.
+						try:
+							await task
+						except asyncio.CancelledError:
+							pass
+						if mode != 'fire_on_start':  # fire_on_start stays at zero CPU
+							_ensure_loading(slug, city, state)
 		except Exception as exc:  # noqa: BLE001 -- one bad reaper pass must not kill every running stream
 			log.error(f'reaper ERROR: {type(exc).__name__}: {exc}')
 
